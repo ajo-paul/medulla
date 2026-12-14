@@ -14,6 +14,7 @@ use crate::commands::{run_integrations, run_login, run_logout};
 #[cfg(feature = "workflows")]
 use crate::commands::{run_mcp_cmd, run_skills_cmd, run_workflow_cmd};
 
+#[allow(dead_code)]
 mod access_gate;
 mod app_loop;
 #[cfg(test)]
@@ -24,6 +25,7 @@ mod control_plane;
 mod event_loop;
 mod hub_relay;
 mod local_host;
+#[allow(dead_code)]
 mod sign_in;
 #[cfg(test)]
 mod sign_in_tests;

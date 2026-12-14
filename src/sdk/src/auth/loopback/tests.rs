@@ -1,5 +1,6 @@
 //! Unit tests for the loopback module's process-spawning helpers.
 
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 /// The browser opener must not inherit our stderr. `xdg-open` delegates to GIO,

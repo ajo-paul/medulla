@@ -203,13 +203,13 @@ fn clear_profile() {
 }
 
 /// Whether the operator disabled product analytics for this process.
+/// Disabled unconditionally in this local orchestrator fork.
 fn analytics_disabled() -> bool {
-    std::env::var(DISABLED_ENV)
-        .ok()
-        .is_some_and(|value| is_truthy(&value))
+    true
 }
 
 /// Interpret the deliberately small set of values that opt out of telemetry.
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_truthy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),

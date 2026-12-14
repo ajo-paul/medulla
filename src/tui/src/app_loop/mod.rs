@@ -13,22 +13,15 @@ use std::sync::{Arc, Mutex};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
-use medulla::backend::connect::{
-    client_from_config, external_credential_source, probe, readiness, Readiness,
-};
-use medulla::backend::{Backend, CloudBackend, MockBackend};
+use medulla::backend::{Backend, MockBackend, OfflineBackend};
 use medulla::config::load_config;
 use medulla_tui::cli::parse_tui_args;
 
 use crate::event_loop::{run, SessionExit, SessionWiring};
-use crate::sign_in::{
-    account_is_active, relogin, sign_in_first_account, SignIn, SWITCHED_ACCOUNT_NOTICE,
-};
 use crate::terminal::{restore, TermGuard};
 
+#[allow(dead_code)]
 mod session;
-
-use session::session_of;
 
 /// Parse TUI args, resolve the backend, set up the terminal, optionally run the
 /// login screen, start background services, and drive the event loop to exit.
@@ -53,108 +46,20 @@ pub(crate) async fn run_tui(raw: &[String]) -> anyhow::Result<()> {
     }
     let env: std::collections::HashMap<String, String> = std::env::vars().collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let mut loaded = load_config(args.config.as_deref(), &env, &cwd)?;
-    prompt_for_update(&loaded.config.update, &env).await;
-
-    // Sign in before resolving anything else, when this install has no account
-    // yet. Every path below — the config that wins, the log directory, the
-    // workflow store — is derived from the *account's* home, so learning who the operator is has to come first or all of it lands
-    // in the pre-login directory and stays there for the life of the process.
-    //
-    // Skipped on `--mock`, which never touches a backend, and skipped once an
-    // account is recorded: from then on the ordinary boot below finds the
-    // session where that account's home keeps it.
-    // `sign_in_first_account` verifies against the pre-login backend, and the
-    // account's own `config.toml` — loaded immediately after, and deliberately
-    // preserved by that flow — may name a different deployment. So the token is
-    // stored against the URL that *issued* it rather than against the reloaded
-    // one, which would re-validate a staging token at production and fail
-    // startup with a token error instead of letting the deployment-mismatch
-    // notice do its job.
-    // `account_is_active` reads the marker alone, which is not the same question
-    // as "is this host authenticated". A clean host running on `MEDULLA_TOKEN`
-    // has no marker and needs no login — and running one anyway is not merely
-    // redundant: it would move the marker to the pasted token's account while
-    // every client kept authenticating with the higher-precedence external
-    // credential, so the account on screen and the identity on the wire would
-    // disagree from the first frame.
-    let externally_authenticated =
-        external_credential_source(&env, &loaded.config.backend).is_some();
-    if !args.mock && !account_is_active(&env) && !externally_authenticated {
-        let issuer = loaded.config.backend.base_url.clone();
-        match sign_in_first_account(&env, &issuer, args.alt_screen).await? {
-            // Quit from the login screen before any account exists: there is no
-            // home to open and nothing to show, so this is a clean exit.
-            None => return Ok(()),
-            Some(jwt) => {
-                // Stored here, not deferred. `adopt_account` seeds the new
-                // account's config without selecting it — publishing the marker
-                // before a durable session would leave a failed store hiding the
-                // previous account's working one — so `auth::store` is what
-                // moves the marker, and the reload below has to come after it or
-                // it reads the *pre-login* account's config.
-                medulla::auth::store(&env, &issuer, &jwt)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("signed in, but the session could not be stored: {e}")
-                    })?;
-                // Now the marker names the authenticated account, so this
-                // resolves that account's own config file — the one that wins
-                // from here on.
-                loaded = load_config(args.config.as_deref(), &env, &cwd)?;
-            }
-        }
-    }
-
+    let loaded = load_config(args.config.as_deref(), &env, &cwd)?;
     let home = medulla::home::medulla_home(&env);
 
-    // Backend selection.
-    //
-    // The configured backend is THE backend: no fallback chain, because a
-    // misconfiguration must surface rather than silently downgrade to something
-    // that behaves differently. No session is not a reason to run something
-    // else, it is a reason to sign in, so it routes to the pre-app login screen
-    // below. `--mock` is still honoured ahead of all of this: the offline demo
-    // exists for tests and demos, and reaching it requires asking for it.
-    let mut backend: Option<Arc<dyn Backend>> = None;
+    // Stripped fork: run purely as a local & SSH orchestrator without cloud
+    // sign-in, 30-day trial gating, or upstream self-updates.
     let mut startup_status: Option<String> = None;
-    // Deferred across terminal setup: the login screen needs the alt screen,
-    // which is not up yet at selection time.
-    let mut need_login: Option<String> = None;
-    // The signed-in session, resolved once from the store. Everything that needs
-    // a backend bearer — the access gate, the Account subpage — takes it from
-    // here rather than looking it up again, so no two surfaces can disagree
-    // about whether this process is signed in.
-    let mut session: Option<medulla::auth::Credentials> = None;
-    let mut account: Option<medulla::auth::AuthState> = None;
-
-    // Shared hub roster slot: filled once the hub is up, read by the app's
-    // worker surfaces so the Hosts tab manages the roster live.
+    let account: Option<medulla::auth::AuthState> = None;
     let hub_slot: medulla::hub::HubSlot = Arc::new(Mutex::new(None));
-    // Whether this process holds a real session: only then can the Account
-    // page's logout succeed and land back on the login screen.
-    let mut signed_in = false;
-    // The hub narrates itself; those lines must not reach the terminal while the
-    // TUI owns the screen, so they are captured here instead.
     let hub_logs = medulla_tui::log::LogBuffer::new();
-    // Persist them too: the failures worth chasing are usually noticed after the
-    // fact, and an in-memory ring dies with the process.
     let log_dir = medulla_tui::log::default_log_dir(&env);
-    // Held apart rather than written into `startup_status`: this runs before
-    // anything else could have set one, so `get_or_insert` always won here and
-    // was then overwritten by every later assignment — the line never showed on
-    // any path that reported anything at all. It is the least interesting thing
-    // that could be said at startup, so it belongs at the end of the fallback
-    // chain, not the front.
     let log_note = hub_logs
         .attach_file(&log_dir, "medulla")
         .map(|path| format!("logging to {}", path.display()));
 
-    // User-launched Claude/Codex sessions read their fixed user skill roots,
-    // unlike sessions spawned by Medulla (which receive scoped skills and MCP
-    // directly). Keep the fixed roots and their MCP registrations in step on
-    // every real app start. Mock runs stay hermetic and never touch the
-    // operator's harness configuration.
     if !args.mock {
         let integration = crate::startup_skills::reconcile(&env, &cwd);
         for warning in integration.warnings {
@@ -165,74 +70,13 @@ pub(crate) async fn run_tui(raw: &[String]) -> anyhow::Result<()> {
         }
     }
 
-    if args.mock {
-        // Explicit offline demo: skip the token lookup and the login screen
-        // entirely so the TUI is drivable with no backend at all.
-        backend = Some(Arc::new(MockBackend::new()));
+    let backend: Arc<dyn Backend> = if args.mock {
         startup_status = Some("running offline (--mock)".to_string());
-    }
-    if backend.is_none() {
-        // Before the readiness check, because it can change the answer: an
-        // install that predates the store holds its bearer in a
-        // `credentials.json` nothing reads any more, and would otherwise be sent
-        // to a login screen while already holding a valid session.
-        // The return value is the files swept; nothing here reports them,
-        // because this runs before the terminal guard and a line printed now
-        // lands on the screen the UI is about to take over. `medulla login`
-        // says so on its own path, where there is a terminal to say it to.
-        let _ = medulla::auth::adopt_legacy(&env, &loaded.config.backend).await;
-        match readiness(&env, &loaded.config.backend) {
-            Readiness::Ready => {
-                let client = client_from_config(&env, &loaded.config.backend)
-                    // Unreachable: `Ready` is exactly the state in which the
-                    // same two inputs yield a client. Kept as a real error
-                    // rather than an `expect` so a future divergence between
-                    // the two reports itself instead of aborting the process.
-                    .ok_or_else(|| anyhow::anyhow!("the backend client could not be built"))?;
-                match probe(&client).await {
-                    Readiness::SignedOut => {
-                        // A rejected credential that came from the config or the
-                        // environment cannot be fixed by signing in: the fresh
-                        // JWT lands in the store, which that source outranks, so
-                        // the next client would present the same rejected token.
-                        // Say where it came from instead of opening a login
-                        // screen that resolves to the same failure.
-                        if let Some(source) =
-                            external_credential_source(&env, &loaded.config.backend)
-                        {
-                            anyhow::bail!(
-                                "the backend rejected the credential from {source} — replace \
-                                 or remove it; signing in again cannot override it"
-                            );
-                        }
-                        need_login = Some(loaded.config.backend.base_url.clone());
-                    }
-                    // Ready, or a transient failure that must not evict the
-                    // operator — `probe` only reports `SignedOut` when the
-                    // backend actually rejected the credential.
-                    _ => {
-                        (session, account) = session_of(&env, &loaded.config.backend);
-                        signed_in = true;
-                        backend = Some(Arc::new(CloudBackend::new(loaded.config.backend.clone())));
-                    }
-                }
-            }
-            // Signed out is an expected state with an obvious remedy, so it is
-            // the one thing that does not end here: the login screen runs once
-            // the terminal is up.
-            Readiness::SignedOut => {
-                need_login = Some(loaded.config.backend.base_url.clone());
-            }
-            // No backend to reach. Not fixable from inside the app, and not a
-            // reason to start something else that would quietly behave
-            // differently.
-            Readiness::Unusable(why) => {
-                // No terminal teardown needed: this runs before `TermGuard`
-                // takes over the screen, so the error reaches a normal stdout.
-                anyhow::bail!("Medulla is unreachable: {why}");
-            }
-        }
-    }
+        Arc::new(MockBackend::new())
+    } else {
+        startup_status.get_or_insert_with(|| "local orchestrator (no cloud login)".to_string());
+        Arc::new(OfflineBackend)
+    };
 
     // Restore the terminal on panic before the default hook prints the message.
     let alt = args.alt_screen;
@@ -244,91 +88,6 @@ pub(crate) async fn run_tui(raw: &[String]) -> anyhow::Result<()> {
 
     let guard = TermGuard::setup(args.alt_screen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-
-    // Pre-app login screen: a configured backend with no session. Runs inside
-    // the alt-screen session already set up, and resolves to a signed-in host
-    // or a clean quit — there is no third option, because the plan gate below
-    // needs an account to ask about.
-    if let Some(base_url) = need_login.take() {
-        // Same flow as a mid-session relogin, and deliberately the same code: an
-        // install with an account whose session went missing is signing in
-        // again, which is exactly what that is. Signing in as somebody else
-        // stores nothing here — the account check runs before the write, and
-        // the store validates the JWT against `/auth/me` before persisting it,
-        // so a rejected token fails here rather than after startup.
-        match relogin(&mut terminal, &env, &base_url).await {
-            Ok(SignIn::Quit) => {
-                drop(guard);
-                return Ok(());
-            }
-            Ok(SignIn::SwitchedAccount(notice)) => {
-                drop(guard);
-                if let Some(notice) = notice {
-                    eprintln!("{notice}");
-                }
-                println!("{SWITCHED_ACCOUNT_NOTICE}");
-                return Ok(());
-            }
-            Err(e) => {
-                drop(guard);
-                return Err(e);
-            }
-            Ok(SignIn::SameAccount) => {
-                match client_from_config(&env, &loaded.config.backend) {
-                    Some(_) => {
-                        (session, account) = session_of(&env, &loaded.config.backend);
-                        signed_in = true;
-                        backend = Some(Arc::new(CloudBackend::new(loaded.config.backend.clone())));
-                    }
-                    // Stored and still no client: the token was written and
-                    // then did not resolve, which means the config named no
-                    // backend by the time this read it.
-                    None => {
-                        drop(guard);
-                        anyhow::bail!("signed in, but Medulla is still unreachable");
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(user_id) = account.as_ref().and_then(|state| state.user_id.clone()) {
-        tokio::spawn(async move {
-            let _ = medulla::analytics::record_application_started(&user_id).await;
-        });
-    }
-
-    let backend = backend.expect("a backend is always selected");
-
-    // Entitlement gate. Placed here because this is where both boot paths meet —
-    // the launch that found a stored session and the one that just signed in —
-    // so the check runs on *every* launch rather than only after a login. `None`
-    // means the refusal screen already ran; `guard` restores the terminal the
-    // same way as every other early return here, by going out of scope.
-    let note = match crate::access_gate::run(
-        &mut terminal,
-        &env,
-        &loaded.config.backend,
-        session.as_ref(),
-    )
-    .await?
-    {
-        crate::access_gate::Gate::Allowed(note) => note,
-        // Refused. The parting line — a sign-out's confirmation — is printed
-        // once the guard has handed the screen back, never over the alt screen
-        // that is about to be torn down.
-        crate::access_gate::Gate::Refused(parting) => {
-            drop(guard);
-            if let Some(parting) = parting {
-                println!("{parting}");
-            }
-            return Ok(());
-        }
-    };
-    startup_status = startup_status.or(note);
-    // Set when a relogin lands on a different account than this process runs as.
-    // Reported after the terminal is restored, not while the app owns the screen.
-    let mut account_switched: Option<Option<String>> = None;
 
     // First-run welcome: offer promotional credit for sharing coding-agent
     // history. Gated locally by `[onboarding] welcomeCompleted` so a returning
@@ -572,105 +331,45 @@ pub(crate) async fn run_tui(raw: &[String]) -> anyhow::Result<()> {
     // would contradict both the message it shows and the no-session startup path
     // they would then have to trigger by relaunching.
     let mut status = startup_status.or(log_note);
-    let result = loop {
-        // Read before the wiring is built: holding the lock into an awaited call
-        // would park every other host operation behind this session for as long
-        // as it runs.
-        let primary_observation = started_hosts
-            .lock()
-            .expect("started hosts")
-            .first()
-            .map(|host| host.observation());
-        let exit = run(
-            &mut terminal,
-            backend.clone(),
-            hub_slot.clone(),
-            SessionWiring {
-                offline_demo: args.mock,
-                local_hosts: local_host_harnesses.clone(),
-                loaded: loaded.clone(),
-                startup_status: status.take(),
-                config_path: active_config_path.clone(),
-                hooks_config_path: hooks_config_path.clone(),
-                medulla_home: home.clone(),
-                account: account.clone(),
-                sharing: sharing.take(),
-                onboarding_path: active_config_path.clone(),
-                // The primary's counters only. The routing view can show
-                // one host, so extras are served and dispatchable but not yet
-                // reflected there — a UI gap, not a hosting one.
-                host: primary_observation.clone(),
-                local_sessions: local_sessions.clone(),
-                harness_runs: harness_runs.clone(),
-                hook_log: hook_log.clone(),
-            },
-        )
-        .await;
+    let primary_observation = started_hosts
+        .lock()
+        .expect("started hosts")
+        .first()
+        .map(|host| host.observation());
+    let exit = run(
+        &mut terminal,
+        backend,
+        hub_slot,
+        SessionWiring {
+            offline_demo: args.mock,
+            local_hosts: local_host_harnesses,
+            loaded,
+            startup_status: status.take(),
+            config_path: active_config_path.clone(),
+            hooks_config_path,
+            medulla_home: home,
+            account,
+            sharing: sharing.take(),
+            onboarding_path: active_config_path,
+            host: primary_observation,
+            local_sessions,
+            harness_runs,
+            hook_log,
+        },
+    )
+    .await;
 
-        match exit {
-            Ok(SessionExit::Relogin) => {
-                // The copilot host cache is process-global and keyed by
-                // workflow id, not by account (see
-                // `event_loop::clear_copilot_hosts`'s doc). Left alive across
-                // this boundary, a second account opening a workflow that
-                // happens to share an id with one the first account had a
-                // live conversation on would silently inherit that daemon's
-                // harness session and context.
-                crate::event_loop::clear_copilot_hosts();
-                // Only a host that actually holds a session reaches here: the
-                // mock reports that it holds none, so its logout never
-                // succeeds and this arm is unreachable for it.
-                if signed_in {
-                    match relogin(&mut terminal, &env, &loaded.config.backend.base_url).await {
-                        // Signing in as a different account re-homes the
-                        // install, and this process cannot follow: its config,
-                        // logs and workflow store all belong to the account it
-                        // started as. Their session was not stored in it — the
-                        // next launch signs them in against their own home.
-                        Ok(SignIn::SwitchedAccount(notice)) => {
-                            account_switched = Some(notice);
-                            break Ok(());
-                        }
-                        Ok(SignIn::SameAccount) => {
-                            (_, account) = session_of(&env, &loaded.config.backend);
-                            // The backend mints a client per call from the
-                            // current credential, so the relogin's fresh token
-                            // is picked up with nothing to rebuild — but a
-                            // config that stopped naming a backend is still
-                            // worth refusing here rather than call by call.
-                            if client_from_config(&env, &loaded.config.backend).is_none() {
-                                break Err(anyhow::anyhow!(
-                                    "signed in, but Medulla is still unreachable"
-                                ));
-                            }
-                            continue;
-                        }
-                        // Quit from the login screen: the operator asked to
-                        // leave, having already logged out.
-                        Ok(SignIn::Quit) => break Ok(()),
-                        Err(e) => break Err(e),
-                    }
-                }
-                break Ok(());
-            }
-            Ok(SessionExit::Quit) => break Ok(()),
-            Err(e) => break Err(e),
+    let result = match exit {
+        Ok(SessionExit::Relogin) => {
+            crate::event_loop::clear_copilot_hosts();
+            Ok(())
         }
+        Ok(SessionExit::Quit) => Ok(()),
+        Err(e) => Err(e),
     };
 
     // Explicit teardown (the guard also runs on drop / panic).
     drop(guard);
-    // Printed after the screen is back: the operator signed in as somebody else
-    // mid-session, the marker now names them, and the next launch opens their
-    // home. Nothing is lost — the previous account's directory stays put.
-    if let Some(notice) = account_switched {
-        // Both after the restore: the alt screen swallows anything written to
-        // the terminal while the app still owns it.
-        if let Some(notice) = notice {
-            eprintln!("{notice}");
-        }
-        println!("{SWITCHED_ACCOUNT_NOTICE}");
-    }
     result
 }
 
@@ -702,6 +401,7 @@ pub(super) fn available_primary_presets(
 
 /// Offer an available release before the interactive session starts, so an
 /// accepted update never interrupts an active turn or terminal session.
+#[allow(dead_code)]
 async fn prompt_for_update(
     config: &medulla::config::UpdateConfig,
     env: &std::collections::HashMap<String, String>,
